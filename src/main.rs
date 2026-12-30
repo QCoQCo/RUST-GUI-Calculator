@@ -1,8 +1,8 @@
 use iced::{
-    Application, Command, Element, Length, Settings, Subscription, Theme,
-    keyboard::{self, KeyCode, Modifiers},
-    widget::{button, column, container, row, text},
-    Background, Color, Event,
+    alignment,
+    keyboard::{self, key::Named, key::Physical, Key, Modifiers},
+    widget::{button, column, container, row, text, Button},
+    Background, Border, Color, Element, Length, Subscription, Task, Theme,
 };
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -12,13 +12,12 @@ use num_traits::{ToPrimitive, Zero};
 type Number = BigRational;
 
 fn main() -> iced::Result {
-    Calculator::run(Settings {
-        window: iced::window::Settings {
-            size: (500, 600),
-            ..Default::default()
-        },
-        ..Default::default()
-    })
+    iced::application(Calculator::new, Calculator::update, Calculator::view)
+        .title("Calculator")
+        .theme(Theme::Dark)
+        .subscription(Calculator::subscription)
+        .window_size((500, 600))
+        .run()
 }
 
 // 연산자 타입 정의
@@ -53,15 +52,15 @@ enum ButtonType {
     AllClear,            // 전체 초기화 (키보드 Esc)
     Sign,                // ±
     Percent,             // %
-    Backspace,           // ⌫ (키보드 전용)
+    Backspace,           // ⌫
 }
 
 #[derive(Debug, Clone)]
 enum Message {
-    ButtonPressed(ButtonType),
-    CharacterTyped(char),                  // 키보드로 입력된 문자
-    KeyPressed(KeyCode, Modifiers),        // Enter, Esc, Backspace 등 특수 키
-    ModifiersChanged(Modifiers),           // Cmd, Ctrl, Alt 등 상태 변경
+    ButtonPressed(ButtonType), // 버튼 클릭 또는 대응하는 키 입력
+    Copy,                      // Cmd+C: 표시 중인 값을 클립보드로 복사
+    Paste,                     // Cmd+V: 클립보드 읽기 요청
+    Pasted(Option<String>),    // 클립보드에서 읽은 내용
 }
 
 // 입력 가능한 최대 자릿수 (디스플레이 폭 한계)
@@ -74,8 +73,8 @@ const SCIENTIFIC_LOWER: f64 = 1e-7;
 // 레이아웃 크기
 const BUTTON_WIDTH: f32 = 100.0;
 const BUTTON_HEIGHT: f32 = 75.0;
-const SPACING: u16 = 10;
-const GRID_WIDTH: f32 = BUTTON_WIDTH * 4.0 + SPACING as f32 * 3.0;
+const SPACING: f32 = 10.0;
+const GRID_WIDTH: f32 = BUTTON_WIDTH * 4.0 + SPACING * 3.0;
 
 struct Calculator {
     display: String,               // 현재 표시할 값
@@ -86,10 +85,24 @@ struct Calculator {
     operator_just_pressed: bool,   // 직전 입력이 연산자였는지
     error: bool,                   // 에러 상태인지 (0으로 나누기, 오버플로)
     last_operation: Option<(Operator, Number)>, // = 반복용 마지막 연산과 오른쪽 피연산자
-    modifiers: Modifiers,          // 현재 눌린 보조 키
+    last_equation: Option<String>, // = 직후 수식 줄에 보여줄 완료된 수식 (예: "5 + 3 =")
 }
 
 impl Calculator {
+    fn new() -> Self {
+        Calculator {
+            display: "0".to_string(),
+            result_value: None,
+            previous_value: None,
+            operator: None,
+            waiting_for_operand: false,
+            operator_just_pressed: false,
+            error: false,
+            last_operation: None,
+            last_equation: None,
+        }
+    }
+
     // 상태 초기화
     fn clear(&mut self) {
         self.display = "0".to_string();
@@ -133,6 +146,10 @@ impl Calculator {
             ButtonType::Backspace => self.operator_just_pressed,
             _ => false,
         };
+        // 완료된 수식은 다음 입력이 들어오면 지움 (= 는 새로 설정, Backspace는 결과를 지우지 않음)
+        if !matches!(button_type, ButtonType::Equals | ButtonType::Backspace) {
+            self.last_equation = None;
+        }
         match button_type {
             ButtonType::Clear => self.clear_entry_or_all(),
             ButtonType::AllClear => self.clear(),
@@ -164,14 +181,39 @@ impl Calculator {
         self.operator
     }
 
-    // 디스플레이 위쪽에 보여줄 대기 중인 수식 (예: "5 ×")
+    // 디스플레이 위쪽에 보여줄 수식
+    // 대기 중인 연산 (예: "5 ×") 또는 = 직후의 완료된 수식 (예: "5 + 3 =")
     fn expression_text(&self) -> String {
         match (self.error, &self.previous_value, self.operator) {
             (false, Some(prev_val), Some(op)) => {
                 format!("{} {}", format_value(prev_val), op.symbol())
             }
-            _ => String::new(),
+            _ => self.last_equation.clone().unwrap_or_default(),
         }
+    }
+
+    // Cmd+C로 복사할 문자열 (에러 상태면 None)
+    fn copy_text(&self) -> Option<String> {
+        if self.error {
+            return None;
+        }
+        // 입력 중인 "1." 같은 형태는 끝의 소수점을 빼고 복사
+        Some(self.display.trim_end_matches('.').to_string())
+    }
+
+    // Cmd+V로 붙여넣은 문자열이 숫자이면 직접 입력한 것처럼 넣음
+    fn paste(&mut self, text: &str) {
+        let Some(number) = normalize_pasted_number(text) else {
+            return;
+        };
+        if self.error {
+            self.clear();
+        }
+        self.display = number;
+        self.result_value = None;
+        self.waiting_for_operand = false;
+        self.operator_just_pressed = false;
+        self.last_equation = None;
     }
 
     // 디스플레이 값을 숫자로 변환
@@ -278,6 +320,14 @@ impl Calculator {
             } else {
                 return;
             };
+
+        // 계산한 수식을 수식 줄에 남김 (에러여도 원인을 알 수 있도록 표시)
+        self.last_equation = Some(format!(
+            "{} {} {} =",
+            format_value(&left),
+            op.symbol(),
+            format_value(&right)
+        ));
 
         match calculate(&left, op, &right) {
             Some(result) => {
@@ -450,14 +500,34 @@ fn char_to_button(c: char) -> Option<ButtonType> {
     Some(button_type)
 }
 
-// 특수 키를 버튼으로 변환 (문자로 들어오지 않는 키)
-fn key_code_to_button(key_code: KeyCode) -> Option<ButtonType> {
-    match key_code {
-        KeyCode::Enter | KeyCode::NumpadEnter => Some(ButtonType::Equals),
-        KeyCode::Escape => Some(ButtonType::AllClear),
-        KeyCode::Backspace => Some(ButtonType::Backspace),
+// 특수 키를 버튼으로 변환
+fn named_key_to_button(named: Named) -> Option<ButtonType> {
+    match named {
+        Named::Enter => Some(ButtonType::Equals),
+        Named::Escape => Some(ButtonType::AllClear),
+        Named::Backspace => Some(ButtonType::Backspace),
         _ => None,
     }
+}
+
+// 키 입력을 버튼으로 변환
+fn key_to_button(key: &Key, text: Option<&str>, modifiers: Modifiers) -> Option<ButtonType> {
+    if is_shortcut(modifiers) {
+        return None;
+    }
+    // Enter, Esc, Backspace는 키 이름 기준 (입력 문자가 "\r" 등이어도 중복 처리 안 됨)
+    if let Key::Named(named) = key {
+        if let Some(button_type) = named_key_to_button(*named) {
+            return Some(button_type);
+        }
+    }
+    // 그 외에는 실제 입력된 문자 기준 (키보드 배열 무관, 예: Shift+8 = '*')
+    let mut chars = text?.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    char_to_button(c)
 }
 
 // Cmd/Ctrl/Alt가 눌렸으면 단축키이므로 계산기 입력으로 처리하지 않음
@@ -465,79 +535,109 @@ fn is_shortcut(modifiers: Modifiers) -> bool {
     modifiers.logo() || modifiers.control() || modifiers.alt()
 }
 
+// 클립보드 단축키 (Cmd+C / Cmd+V, macOS 외에는 Ctrl)
+// 한글 입력 상태에서도 동작하도록 물리 키 위치로 판별
+fn clipboard_shortcut(key: &Key, physical_key: Physical, modifiers: Modifiers) -> Option<Message> {
+    if !modifiers.command() || modifiers.alt() || modifiers.shift() {
+        return None;
+    }
+    match key.to_latin(physical_key)? {
+        'c' => Some(Message::Copy),
+        'v' => Some(Message::Paste),
+        _ => None,
+    }
+}
+
+// 키 입력을 메시지로 변환
+fn key_to_message(
+    key: &Key,
+    physical_key: Physical,
+    text: Option<&str>,
+    modifiers: Modifiers,
+) -> Option<Message> {
+    clipboard_shortcut(key, physical_key, modifiers)
+        .or_else(|| key_to_button(key, text, modifiers).map(Message::ButtonPressed))
+}
+
+// 붙여넣은 문자열을 입력 형태로 정리 (숫자가 아니거나 자릿수 초과면 None)
+// 예: " -007.50 " → "-7.50", ".5" → "0.5"
+fn normalize_pasted_number(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (integer_part, fraction_part) = match digits.split_once('.') {
+        Some((integer_part, fraction_part)) => (integer_part, Some(fraction_part)),
+        None => (digits, None),
+    };
+
+    let all_digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+    if !all_digits(integer_part) || !fraction_part.is_none_or(all_digits) {
+        return None;
+    }
+    if integer_part.is_empty() && fraction_part.is_none_or(str::is_empty) {
+        return None;
+    }
+
+    let integer_part = match integer_part.trim_start_matches('0') {
+        "" => "0",
+        trimmed => trimmed,
+    };
+    let mut number = integer_part.to_string();
+    if let Some(fraction_part) = fraction_part {
+        number.push('.');
+        number.push_str(fraction_part);
+    }
+    if count_digits(&number) > MAX_INPUT_DIGITS {
+        return None;
+    }
+    // 0이 아닐 때만 음수 부호 유지
+    if negative && number.chars().any(|c| matches!(c, '1'..='9')) {
+        number.insert(0, '-');
+    }
+    Some(number)
+}
+
 // 문자열에 포함된 숫자 자릿수 (부호, 소수점 제외)
 fn count_digits(s: &str) -> usize {
     s.chars().filter(|c| c.is_ascii_digit()).count()
 }
 
-impl Application for Calculator {
-    type Message = Message;
-    type Theme = Theme;
-    type Executor = iced::executor::Default;
-    type Flags = ();
-
-    fn new(_flags: ()) -> (Self, Command<Message>) {
-        (
-            Calculator {
-                display: "0".to_string(),
-                result_value: None,
-                previous_value: None,
-                operator: None,
-                waiting_for_operand: false,
-                operator_just_pressed: false,
-                error: false,
-                last_operation: None,
-                modifiers: Modifiers::default(),
-            },
-            Command::none(),
-        )
-    }
-
-    fn title(&self) -> String {
-        String::from("Calculator")
-    }
-
-    fn update(&mut self, message: Message) -> Command<Message> {
+impl Calculator {
+    fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ButtonPressed(button_type) => self.press(button_type),
-            Message::CharacterTyped(c) => {
-                if !is_shortcut(self.modifiers) {
-                    if let Some(button_type) = char_to_button(c) {
-                        self.press(button_type);
-                    }
+            Message::Copy => {
+                if let Some(text) = self.copy_text() {
+                    return iced::clipboard::write(text);
                 }
             }
-            Message::KeyPressed(key_code, modifiers) => {
-                if !is_shortcut(modifiers) {
-                    if let Some(button_type) = key_code_to_button(key_code) {
-                        self.press(button_type);
-                    }
-                }
-            }
-            Message::ModifiersChanged(modifiers) => self.modifiers = modifiers,
+            Message::Paste => return iced::clipboard::read().map(Message::Pasted),
+            Message::Pasted(Some(text)) => self.paste(&text),
+            Message::Pasted(None) => {}
         }
-        Command::none()
+        Task::none()
     }
 
     // 키보드 이벤트 구독
     fn subscription(&self) -> Subscription<Message> {
-        iced::subscription::events_with(|event, status| {
+        iced::event::listen_with(|event, status, _window| {
             // 위젯이 이미 처리한 이벤트는 무시
             if status == iced::event::Status::Captured {
                 return None;
             }
-            match event {
-                Event::Keyboard(keyboard::Event::CharacterReceived(c)) => {
-                    Some(Message::CharacterTyped(c))
-                }
-                Event::Keyboard(keyboard::Event::KeyPressed { key_code, modifiers }) => {
-                    Some(Message::KeyPressed(key_code, modifiers))
-                }
-                Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-                    Some(Message::ModifiersChanged(modifiers))
-                }
-                _ => None,
-            }
+            let iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                text,
+                modifiers,
+                ..
+            }) = event
+            else {
+                return None;
+            };
+            key_to_message(&key, physical_key, text.as_deref(), modifiers)
         })
     }
 
@@ -552,37 +652,12 @@ impl Application for Calculator {
         .spacing(SPACING);
 
         // 창 크기가 바뀌어도 계산기를 가운데에 배치
-        container(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x()
-            .center_y()
-            .into()
-    }
-
-    fn theme(&self) -> Theme {
-        Theme::Dark
+        container(content).center(Length::Fill).into()
     }
 }
 
 // 디스플레이 영역 컴포넌트 (개선: 긴 숫자 처리)
 fn display_area(value: &str, expression: String) -> Element<'_, Message> {
-    struct DisplayStyle;
-
-    impl container::StyleSheet for DisplayStyle {
-        type Style = Theme;
-
-        fn appearance(&self, _style: &Self::Style) -> container::Appearance {
-            container::Appearance {
-                background: Some(Background::Color(Color::from_rgb(0.15, 0.15, 0.15))),
-                border_color: Color::from_rgb(0.4, 0.4, 0.4),
-                border_width: 2.0,
-                border_radius: 10.0.into(),
-                ..Default::default()
-            }
-        }
-    }
-
     // 긴 숫자에 대해 폰트 크기 자동 조정
     let font_size = if value.len() > 12 {
         32.0
@@ -592,29 +667,41 @@ fn display_area(value: &str, expression: String) -> Element<'_, Message> {
         48.0
     };
 
-    // 위: 대기 중인 수식 (작고 흐리게), 아래: 현재 값
+    // 긴 수식(예: "-123456789012345 × 1.5e300 =")은 한 줄에 들어가도록 작게
+    let expression_size = if expression.chars().count() > 28 { 14.0 } else { 20.0 };
+
+    // 위: 수식 (작고 흐리게), 아래: 현재 값
     let expression = text(expression)
-        .size(20)
-        .style(Color::from_rgb(0.6, 0.6, 0.6))
+        .size(expression_size)
+        .color(Color::from_rgb(0.6, 0.6, 0.6))
         .width(Length::Fill)
-        .horizontal_alignment(iced::alignment::Horizontal::Right);
+        .align_x(alignment::Horizontal::Right);
 
     let value = text(value)
-        .size(font_size as u16)
+        .size(font_size)
         .width(Length::Fill)
         .height(Length::Fill)
-        .horizontal_alignment(iced::alignment::Horizontal::Right)
-        .vertical_alignment(iced::alignment::Vertical::Center);
+        .align_x(alignment::Horizontal::Right)
+        .align_y(alignment::Vertical::Center);
 
     container(column![expression, value])
         .width(Length::Fixed(GRID_WIDTH))
         .height(Length::Fixed(120.0))
         .padding([10, 20])
-        .style(iced::theme::Container::Custom(Box::new(DisplayStyle)))
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.15, 0.15, 0.15))),
+            border: Border {
+                color: Color::from_rgb(0.4, 0.4, 0.4),
+                width: 2.0,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        })
         .into()
 }
 
 // 버튼 스타일 타입
+#[derive(Clone, Copy)]
 enum ButtonStyleType {
     Number,    // 숫자 버튼
     Operator,  // 연산자 버튼
@@ -623,74 +710,53 @@ enum ButtonStyleType {
     Equals,    // = 버튼
 }
 
-// 버튼 스타일 시트
-struct ButtonStyle {
-    style_type: ButtonStyleType,
+// 버튼 스타일
+fn button_style(style_type: ButtonStyleType, status: button::Status) -> button::Style {
+    let (background, text_color) = match style_type {
+        ButtonStyleType::Number => {
+            // 숫자 버튼: 어두운 회색
+            (Color::from_rgb(0.3, 0.3, 0.3), Color::WHITE)
+        }
+        ButtonStyleType::Operator => {
+            // 연산자 버튼: 주황색
+            (Color::from_rgb(1.0, 0.6, 0.0), Color::WHITE)
+        }
+        ButtonStyleType::ActiveOperator => {
+            // 선택된 연산자 버튼: 색 반전 (흰 배경, 주황 글자)
+            (Color::WHITE, Color::from_rgb(1.0, 0.6, 0.0))
+        }
+        ButtonStyleType::Function => {
+            // 기능 버튼: 밝은 회색
+            (Color::from_rgb(0.5, 0.5, 0.5), Color::WHITE)
+        }
+        ButtonStyleType::Equals => {
+            // = 버튼: 파란색
+            (Color::from_rgb(0.0, 0.5, 1.0), Color::WHITE)
+        }
+    };
+
+    // 호버 시 약간 밝게, 눌렀을 때 약간 어둡게
+    let background = match status {
+        button::Status::Hovered => adjust_brightness(background, 0.1),
+        button::Status::Pressed => adjust_brightness(background, -0.1),
+        button::Status::Active | button::Status::Disabled => background,
+    };
+
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color,
+        border: Border::default().rounded(10),
+        ..Default::default()
+    }
 }
 
-impl button::StyleSheet for ButtonStyle {
-    type Style = Theme;
-
-    fn active(&self, _style: &Self::Style) -> button::Appearance {
-        let (background, text_color) = match self.style_type {
-            ButtonStyleType::Number => {
-                // 숫자 버튼: 어두운 회색
-                (Color::from_rgb(0.3, 0.3, 0.3), Color::WHITE)
-            }
-            ButtonStyleType::Operator => {
-                // 연산자 버튼: 주황색
-                (Color::from_rgb(1.0, 0.6, 0.0), Color::WHITE)
-            }
-            ButtonStyleType::ActiveOperator => {
-                // 선택된 연산자 버튼: 색 반전 (흰 배경, 주황 글자)
-                (Color::WHITE, Color::from_rgb(1.0, 0.6, 0.0))
-            }
-            ButtonStyleType::Function => {
-                // 기능 버튼: 밝은 회색
-                (Color::from_rgb(0.5, 0.5, 0.5), Color::WHITE)
-            }
-            ButtonStyleType::Equals => {
-                // = 버튼: 파란색
-                (Color::from_rgb(0.0, 0.5, 1.0), Color::WHITE)
-            }
-        };
-
-        button::Appearance {
-            background: Some(Background::Color(background)),
-            text_color,
-            border_radius: 10.0.into(),
-            border_width: 0.0,
-            border_color: Color::TRANSPARENT,
-            ..Default::default()
-        }
-    }
-
-    fn hovered(&self, style: &Self::Style) -> button::Appearance {
-        let mut appearance = self.active(style);
-        // 호버 시 약간 밝게
-        if let Some(Background::Color(color)) = appearance.background {
-            appearance.background = Some(Background::Color(Color {
-                r: (color.r + 0.1).min(1.0),
-                g: (color.g + 0.1).min(1.0),
-                b: (color.b + 0.1).min(1.0),
-                a: color.a,
-            }));
-        }
-        appearance
-    }
-
-    fn pressed(&self, style: &Self::Style) -> button::Appearance {
-        let mut appearance = self.active(style);
-        // 눌렀을 때 약간 어둡게
-        if let Some(Background::Color(color)) = appearance.background {
-            appearance.background = Some(Background::Color(Color {
-                r: (color.r - 0.1).max(0.0),
-                g: (color.g - 0.1).max(0.0),
-                b: (color.b - 0.1).max(0.0),
-                a: color.a,
-            }));
-        }
-        appearance
+// 색의 밝기를 조정 (0.0 ~ 1.0 범위 유지)
+fn adjust_brightness(color: Color, amount: f32) -> Color {
+    Color {
+        r: (color.r + amount).clamp(0.0, 1.0),
+        g: (color.g + amount).clamp(0.0, 1.0),
+        b: (color.b + amount).clamp(0.0, 1.0),
+        a: color.a,
     }
 }
 
@@ -710,10 +776,10 @@ fn button_grid(
     };
 
     column![
-        // 첫 번째 행: C(AC), ±, %, ÷
+        // 첫 번째 행: C(AC), ⌫, %, ÷
         row![
             calc_button(clear_label, ButtonType::Clear, ButtonStyleType::Function),
-            calc_button("±", ButtonType::Sign, ButtonStyleType::Function),
+            calc_button("⌫", ButtonType::Backspace, ButtonStyleType::Function),
             calc_button("%", ButtonType::Percent, ButtonStyleType::Function),
             operator_button(Operator::Divide),
         ]
@@ -742,10 +808,10 @@ fn button_grid(
             operator_button(Operator::Add),
         ]
         .spacing(SPACING),
-        // 다섯 번째 행: 0 (버튼 2칸 + 간격), ., =
+        // 다섯 번째 행: ±, 0, ., =
         row![
-            calc_button("0", ButtonType::Number('0'), ButtonStyleType::Number)
-                .width(Length::Fixed(BUTTON_WIDTH * 2.0 + SPACING as f32)),
+            calc_button("±", ButtonType::Sign, ButtonStyleType::Function),
+            calc_button("0", ButtonType::Number('0'), ButtonStyleType::Number),
             calc_button(".", ButtonType::Decimal, ButtonStyleType::Number),
             calc_button("=", ButtonType::Equals, ButtonStyleType::Equals),
         ]
@@ -760,21 +826,18 @@ fn calc_button<'a>(
     label: &'a str,
     button_type: ButtonType,
     style_type: ButtonStyleType,
-) -> button::Button<'a, Message> {
+) -> Button<'a, Message> {
     // 라벨을 버튼 가운데에 배치
     let label = text(label)
         .size(28)
         .width(Length::Fill)
         .height(Length::Fill)
-        .horizontal_alignment(iced::alignment::Horizontal::Center)
-        .vertical_alignment(iced::alignment::Vertical::Center);
+        .center();
 
     button(label)
         .width(Length::Fixed(BUTTON_WIDTH))
         .height(Length::Fixed(BUTTON_HEIGHT))
-        .style(iced::theme::Button::Custom(Box::new(ButtonStyle {
-            style_type,
-        })))
+        .style(move |_theme, status| button_style(style_type, status))
         .on_press(Message::ButtonPressed(button_type))
 }
 
@@ -783,7 +846,7 @@ mod tests {
     use super::*;
 
     fn new_calc() -> Calculator {
-        Calculator::new(()).0
+        Calculator::new()
     }
 
     // 키 문자열을 버튼 입력으로 변환해 순서대로 누름
@@ -1140,31 +1203,66 @@ mod tests {
         assert_eq!(char_to_button('a'), None);
     }
 
+    fn key(c: &str) -> Key {
+        Key::Character(c.into())
+    }
+
     #[test]
-    fn key_code_mapping() {
-        assert_eq!(key_code_to_button(KeyCode::Enter), Some(ButtonType::Equals));
-        assert_eq!(key_code_to_button(KeyCode::NumpadEnter), Some(ButtonType::Equals));
-        assert_eq!(key_code_to_button(KeyCode::Escape), Some(ButtonType::AllClear));
-        assert_eq!(key_code_to_button(KeyCode::Backspace), Some(ButtonType::Backspace));
-        // 숫자 키는 문자 입력으로 처리하므로 키 코드로는 매핑하지 않음
-        assert_eq!(key_code_to_button(KeyCode::Key1), None);
+    fn named_key_mapping() {
+        let none = Modifiers::default();
+        // 특수 키는 입력 문자("\r" 등)가 함께 와도 키 이름 기준으로 한 번만 처리
+        assert_eq!(key_to_button(&Key::Named(Named::Enter), Some("\r"), none), Some(ButtonType::Equals));
+        assert_eq!(key_to_button(&Key::Named(Named::Escape), Some("\u{1b}"), none), Some(ButtonType::AllClear));
+        assert_eq!(key_to_button(&Key::Named(Named::Backspace), Some("\u{8}"), none), Some(ButtonType::Backspace));
+        assert_eq!(key_to_button(&Key::Named(Named::Tab), Some("\t"), none), None);
+    }
+
+    #[test]
+    fn typed_text_mapping() {
+        let none = Modifiers::default();
+        assert_eq!(key_to_button(&key("7"), Some("7"), none), Some(ButtonType::Number('7')));
+        // Shift+8은 키는 '8'이지만 입력 문자는 '*'
+        assert_eq!(
+            key_to_button(&key("8"), Some("*"), Modifiers::SHIFT),
+            Some(ButtonType::Operator(Operator::Multiply))
+        );
+        assert_eq!(key_to_button(&key("a"), Some("a"), none), None);
+        assert_eq!(key_to_button(&key("a"), None, none), None);
+        assert_eq!(key_to_button(&key("ab"), Some("ab"), none), None);
+    }
+
+    #[test]
+    fn shortcuts_are_ignored() {
+        // Cmd+C(복사)가 C(초기화)로 처리되면 안 됨
+        assert_eq!(key_to_button(&key("c"), Some("c"), Modifiers::COMMAND), None);
+        assert_eq!(key_to_button(&key("5"), Some("5"), Modifiers::CTRL), None);
+        assert_eq!(key_to_button(&key("5"), Some("5"), Modifiers::ALT), None);
+        assert_eq!(key_to_button(&Key::Named(Named::Backspace), None, Modifiers::COMMAND), None);
+    }
+
+    // 키 입력을 구독과 같은 경로로 처리
+    fn send_key(calc: &mut Calculator, key: Key, text: Option<&str>) {
+        if let Some(button_type) = key_to_button(&key, text, Modifiers::default()) {
+            let _ = calc.update(Message::ButtonPressed(button_type));
+        }
     }
 
     fn type_chars(calc: &mut Calculator, chars: &str) {
         for c in chars.chars() {
-            let _ = calc.update(Message::CharacterTyped(c));
+            let c = c.to_string();
+            send_key(calc, key(&c), Some(&c));
         }
     }
 
-    fn press_key(calc: &mut Calculator, key_code: KeyCode) {
-        let _ = calc.update(Message::KeyPressed(key_code, Modifiers::default()));
+    fn press_key(calc: &mut Calculator, named: Named) {
+        send_key(calc, Key::Named(named), None);
     }
 
     #[test]
     fn keyboard_calculation() {
         let mut calc = new_calc();
         type_chars(&mut calc, "12*3");
-        press_key(&mut calc, KeyCode::Enter);
+        press_key(&mut calc, Named::Enter);
         assert_eq!(calc.display_text(), "36");
     }
 
@@ -1172,37 +1270,10 @@ mod tests {
     fn keyboard_backspace_and_escape() {
         let mut calc = new_calc();
         type_chars(&mut calc, "123");
-        press_key(&mut calc, KeyCode::Backspace);
+        press_key(&mut calc, Named::Backspace);
         assert_eq!(calc.display_text(), "12");
-        press_key(&mut calc, KeyCode::Escape);
+        press_key(&mut calc, Named::Escape);
         assert_eq!(calc.display_text(), "0");
-    }
-
-    #[test]
-    fn shortcuts_are_ignored() {
-        let mut calc = new_calc();
-        type_chars(&mut calc, "12");
-
-        // Cmd+C(복사)가 C(초기화)로 처리되면 안 됨
-        let _ = calc.update(Message::ModifiersChanged(Modifiers::COMMAND));
-        type_chars(&mut calc, "c");
-        let _ = calc.update(Message::KeyPressed(KeyCode::Backspace, Modifiers::COMMAND));
-        assert_eq!(calc.display_text(), "12");
-
-        // 보조 키를 떼면 다시 입력됨
-        let _ = calc.update(Message::ModifiersChanged(Modifiers::default()));
-        type_chars(&mut calc, "3");
-        assert_eq!(calc.display_text(), "123");
-    }
-
-    #[test]
-    fn shift_is_not_a_shortcut() {
-        // Shift+8 = '*', Shift+= = '+' 처럼 Shift는 문자 입력에 필요
-        let mut calc = new_calc();
-        let _ = calc.update(Message::ModifiersChanged(Modifiers::SHIFT));
-        type_chars(&mut calc, "6*7");
-        press_key(&mut calc, KeyCode::Enter);
-        assert_eq!(calc.display_text(), "42");
     }
 
     // ===== 선택된 연산자 표시 =====
@@ -1257,9 +1328,7 @@ mod tests {
     fn expression_is_empty_without_pending_operation() {
         assert_eq!(state_after("").expression_text(), "");
         assert_eq!(state_after("5").expression_text(), "");
-        assert_eq!(state_after("5+3=").expression_text(), "");
         assert_eq!(state_after("5+C").expression_text(), "");
-        assert_eq!(state_after("5/0=").expression_text(), "");
     }
 
     // ===== 버그 8: = 결과를 이어서 계산할 때 정밀도 유지 =====
@@ -1383,7 +1452,7 @@ mod tests {
     fn escape_always_clears_everything() {
         let mut calc = new_calc();
         type_chars(&mut calc, "12+3");
-        press_key(&mut calc, KeyCode::Escape);
+        press_key(&mut calc, Named::Escape);
         assert_eq!(calc.display_text(), "0");
         assert_eq!(calc.expression_text(), "");
     }
@@ -1415,5 +1484,161 @@ mod tests {
     #[test]
     fn backspace_on_negative_zero() {
         assert_eq!(display_after("5+±⌫"), "0");
+    }
+
+    // ===== = 직후 완료된 수식 표시 =====
+
+    #[test]
+    fn equals_shows_completed_equation() {
+        assert_eq!(state_after("5+3=").expression_text(), "5 + 3 =");
+        assert_eq!(state_after("12*1.5=").expression_text(), "12 × 1.5 =");
+        // 연산자 직후 = 는 같은 값을 한 번 더 사용
+        assert_eq!(state_after("5+=").expression_text(), "5 + 5 =");
+    }
+
+    #[test]
+    fn repeated_equals_shows_actual_equation() {
+        assert_eq!(state_after("5+3==").expression_text(), "8 + 3 =");
+        assert_eq!(state_after("5+3=10=").expression_text(), "10 + 3 =");
+    }
+
+    #[test]
+    fn equation_shows_cause_of_error() {
+        assert_eq!(state_after("5/0=").expression_text(), "5 ÷ 0 =");
+    }
+
+    #[test]
+    fn equation_is_cleared_by_next_input() {
+        assert_eq!(state_after("5+3=7").expression_text(), "");
+        assert_eq!(state_after("5+3=±").expression_text(), "");
+        assert_eq!(state_after("5+3=%").expression_text(), "");
+        assert_eq!(state_after("5+3=C").expression_text(), "");
+        // 다음 연산자를 누르면 대기 중인 연산 표시로 바뀜
+        assert_eq!(state_after("5+3=*").expression_text(), "8 ×");
+    }
+
+    #[test]
+    fn backspace_keeps_equation_on_result() {
+        // 결과 표시 중에는 Backspace가 아무것도 지우지 않으므로 수식도 유지
+        assert_eq!(state_after("5+3=⌫").expression_text(), "5 + 3 =");
+    }
+
+    // ===== 복사 / 붙여넣기 =====
+
+    #[test]
+    fn copy_text_is_displayed_value() {
+        assert_eq!(state_after("5+3=").copy_text().as_deref(), Some("8"));
+        assert_eq!(state_after("1/3=").copy_text().as_deref(), Some("0.3333333333"));
+        assert_eq!(state_after("12").copy_text().as_deref(), Some("12"));
+        // 입력 중인 끝 소수점은 빼고 복사
+        assert_eq!(state_after("1.").copy_text().as_deref(), Some("1"));
+        assert_eq!(state_after("5/0=").copy_text(), None);
+    }
+
+    #[test]
+    fn normalize_pasted_numbers() {
+        assert_eq!(normalize_pasted_number("42").as_deref(), Some("42"));
+        assert_eq!(normalize_pasted_number(" -007.50 \n").as_deref(), Some("-7.50"));
+        assert_eq!(normalize_pasted_number(".5").as_deref(), Some("0.5"));
+        assert_eq!(normalize_pasted_number("3.").as_deref(), Some("3."));
+        assert_eq!(normalize_pasted_number("-0").as_deref(), Some("0"));
+        assert_eq!(normalize_pasted_number(&"9".repeat(15)).as_deref(), Some("999999999999999"));
+    }
+
+    #[test]
+    fn reject_non_numbers_when_pasting() {
+        for text in ["", "-", ".", "abc", "1,234", "1.2.3", "1e5", "--1", "+3", "12 34"] {
+            assert_eq!(normalize_pasted_number(text), None, "{text:?}");
+        }
+        // 15자리 초과
+        assert_eq!(normalize_pasted_number(&"9".repeat(16)), None);
+    }
+
+    #[test]
+    fn paste_works_like_typing() {
+        let mut calc = state_after("5+");
+        calc.paste("1.5");
+        assert_eq!(calc.display_text(), "1.5");
+        press(&mut calc, "=");
+        assert_eq!(calc.display_text(), "6.5");
+
+        // 붙여넣은 뒤 이어서 입력 가능
+        let mut calc = new_calc();
+        calc.paste("12");
+        press(&mut calc, "3");
+        assert_eq!(calc.display_text(), "123");
+    }
+
+    #[test]
+    fn paste_replaces_result_and_recovers_from_error() {
+        let mut calc = state_after("5+3=");
+        calc.paste("7");
+        press(&mut calc, "*2=");
+        assert_eq!(calc.display_text(), "14");
+
+        let mut calc = state_after("5/0=");
+        calc.paste("7");
+        assert_eq!(calc.display_text(), "7");
+        assert_eq!(calc.expression_text(), "");
+    }
+
+    #[test]
+    fn invalid_paste_changes_nothing() {
+        let mut calc = state_after("5+3");
+        calc.paste("hello");
+        assert_eq!(calc.display_text(), "3");
+        assert_eq!(calc.expression_text(), "5 +");
+    }
+
+    #[test]
+    fn paste_after_operator_counts_as_operand() {
+        // 연산자 직후 붙여넣으면 피연산자가 들어온 것이므로 다음 연산자는 계산을 수행
+        let mut calc = state_after("5+");
+        calc.paste("3");
+        press(&mut calc, "*");
+        assert_eq!(calc.expression_text(), "8 ×");
+    }
+
+    // ===== 클립보드 단축키 =====
+
+    fn code(code: keyboard::key::Code) -> Physical {
+        Physical::Code(code)
+    }
+
+    #[test]
+    fn clipboard_shortcuts() {
+        use keyboard::key::Code;
+        let cmd = Modifiers::COMMAND;
+        assert!(matches!(
+            key_to_message(&key("c"), code(Code::KeyC), Some("c"), cmd),
+            Some(Message::Copy)
+        ));
+        assert!(matches!(
+            key_to_message(&key("v"), code(Code::KeyV), Some("v"), cmd),
+            Some(Message::Paste)
+        ));
+        // 한글 입력 상태 (ㅊ = C 키, ㅍ = V 키)
+        assert!(matches!(
+            key_to_message(&key("ㅊ"), code(Code::KeyC), Some("ㅊ"), cmd),
+            Some(Message::Copy)
+        ));
+        assert!(matches!(
+            key_to_message(&key("ㅍ"), code(Code::KeyV), Some("ㅍ"), cmd),
+            Some(Message::Paste)
+        ));
+    }
+
+    #[test]
+    fn other_shortcuts_are_still_ignored() {
+        use keyboard::key::Code;
+        let cmd = Modifiers::COMMAND;
+        // Cmd+X, Cmd+Shift+C, Cmd+Alt+V, 보조 키 없는 c
+        assert!(key_to_message(&key("x"), code(Code::KeyX), Some("x"), cmd).is_none());
+        assert!(key_to_message(&key("C"), code(Code::KeyC), Some("C"), cmd | Modifiers::SHIFT).is_none());
+        assert!(key_to_message(&key("v"), code(Code::KeyV), Some("v"), cmd | Modifiers::ALT).is_none());
+        assert!(matches!(
+            key_to_message(&key("c"), code(Code::KeyC), Some("c"), Modifiers::default()),
+            Some(Message::ButtonPressed(ButtonType::Clear))
+        ));
     }
 }
